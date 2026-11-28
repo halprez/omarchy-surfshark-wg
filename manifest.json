@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "halprez.surfshark-wg",
+  "name": "Surfshark WireGuard",
+  "version": "1.0.0",
+  "author": "halprez",
+  "license": "MIT",
+  "description": "Surfshark VPN over WireGuard and NetworkManager: connection status, server switching, live traffic monitor and connection health in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Surfshark VPN",
+    "description": "See whether the VPN is up, switch servers, and watch traffic and latency.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,200 @@
+#!/bin/bash
+# surfshark-wg: Surfshark over WireGuard, managed by NetworkManager.
+# Connecting and disconnecting needs no sudo (NetworkManager + polkit).
+#
+#   surfshark-wg import [dir|file.conf...]  Import Surfshark WireGuard .conf files (default: ~/Downloads)
+#   surfshark-wg list                       List imported servers
+#   surfshark-wg up <server>                Connect to a server (e.g. es-mad)
+#   surfshark-wg down                       Disconnect
+#   surfshark-wg toggle                     Connect to the last server, or disconnect
+#   surfshark-wg pick                       Choose a server from the Omarchy menu
+#   surfshark-wg remove <server>            Delete an imported server
+#   surfshark-wg status                     JSON status (used by the bar widget)
+#   surfshark-wg publicip                   Public IP and location, as JSON (asks ipinfo.io)
+#   surfshark-wg latency                    Round trip time in ms to 1.1.1.1 (-1 if no reply)
+
+set -uo pipefail
+
+PREFIX="${SURFSHARK_WG_PREFIX:-ss-}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/surfshark-wg"
+LAST_FILE="$STATE_DIR/last"
+mkdir -p "$STATE_DIR"
+
+# Messages follow the system language (Spanish or English).
+if [[ ${LC_ALL:-${LC_MESSAGES:-${LANG:-}}} == es* ]]; then
+  M_CONNECTED="VPN conectada"; M_DISCONNECTED="VPN desconectada"; M_FAILED="No se pudo conectar"
+  M_NOSERVERS="Sin servidores"; M_IMPORT_HINT="Importa tus .conf con: surfshark-wg import"
+  M_DISCONNECT="Desconectar"; M_IMPORTED="Importado"; M_IMPORT_ERR="Error importando"
+  M_IMPORTED_N="servidor(es) importado(s)"; M_USAGE_UP="uso: surfshark-wg up <servidor>"
+  M_REMOVED="Eliminado"; M_NOTFOUND="No existe el servidor"
+else
+  M_CONNECTED="VPN connected"; M_DISCONNECTED="VPN disconnected"; M_FAILED="Could not connect"
+  M_NOSERVERS="No servers"; M_IMPORT_HINT="Import your .conf files with: surfshark-wg import"
+  M_DISCONNECT="Disconnect"; M_IMPORTED="Imported"; M_IMPORT_ERR="Failed to import"
+  M_IMPORTED_N="server(s) imported"; M_USAGE_UP="usage: surfshark-wg up <server>"
+  M_REMOVED="Removed"; M_NOTFOUND="No such server"
+fi
+
+list() {
+  nmcli -t -f NAME,TYPE connection show 2>/dev/null |
+    awk -F: -v p="$PREFIX" '$2=="wireguard" && index($1,p)==1 {print $1}' | sort
+}
+
+active() {
+  nmcli -t -f NAME,TYPE connection show --active 2>/dev/null |
+    awk -F: -v p="$PREFIX" '$2=="wireguard" && index($1,p)==1 {print $1; exit}'
+}
+
+notify() { notify-send -a "Surfshark" "$@" 2>/dev/null || true; }
+label() { echo "${1#"$PREFIX"}"; }
+conn_name() { [[ $1 == "$PREFIX"* ]] && echo "$1" || echo "$PREFIX$1"; }
+
+up() {
+  local name current
+  name=$(conn_name "$1")
+  list | grep -qx -- "$name" || { echo "$M_NOTFOUND: $(label "$name")" >&2; return 1; }
+  current=$(active)
+  [[ -n $current && $current != "$name" ]] && nmcli connection down "$current" >/dev/null
+  if nmcli connection up "$name" >/dev/null 2>&1; then
+    echo "$name" >"$LAST_FILE"
+    date +%s >"$STATE_DIR/since"
+    echo "$name" >"$STATE_DIR/since-name"
+    notify "$M_CONNECTED" "$(label "$name")"
+  else
+    notify -u critical "$M_FAILED" "$(label "$name")"
+    return 1
+  fi
+}
+
+down() {
+  local current
+  current=$(active)
+  [[ -z $current ]] && return 0
+  nmcli connection down "$current" >/dev/null && notify "$M_DISCONNECTED" "$(label "$current")"
+}
+
+json_status() {
+  local current last servers="" s rx=0 tx=0 since=0 address="" endpoint="" dev
+  current=$(active)
+  last=$(cat "$LAST_FILE" 2>/dev/null)
+  while IFS= read -r s; do
+    [[ -n $s ]] && servers+="${servers:+,}\"$(label "$s")\""
+  done < <(list)
+  if [[ -n $current ]]; then
+    dev=/sys/class/net/$current
+    rx=$(cat "$dev/statistics/rx_bytes" 2>/dev/null || echo 0)
+    tx=$(cat "$dev/statistics/tx_bytes" 2>/dev/null || echo 0)
+    if [[ $(cat "$STATE_DIR/since-name" 2>/dev/null) == "$current" ]]; then
+      since=$(cat "$STATE_DIR/since" 2>/dev/null || echo 0)
+    else
+      # Connected outside this tool: the interface's creation time.
+      since=$(stat -c %Y "$dev" 2>/dev/null || echo 0)
+    fi
+    address=$(nmcli -g IP4.ADDRESS device show "$current" 2>/dev/null | head -1)
+    endpoint=$(nmcli -g wireguard.peers connection show "$current" 2>/dev/null | head -1 |
+      sed -n 's/.*endpoint=\([^ ,;]*\).*/\1/p' | tr -d '\\')
+  fi
+  printf '{"connected":%s,"label":"%s","last":"%s","servers":[%s],"rx":%s,"tx":%s,"since":%s,"address":"%s","endpoint":"%s"}\n' \
+    "$([[ -n $current ]] && echo true || echo false)" "$(label "$current")" "$(label "$last")" \
+    "$servers" "${rx:-0}" "${tx:-0}" "${since:-0}" "$address" "$endpoint"
+}
+
+case "${1:-help}" in
+  list) list | while IFS= read -r s; do label "$s"; done ;;
+
+  status) json_status ;;
+
+  publicip)
+    curl -fsS --max-time 5 https://ipinfo.io/json 2>/dev/null |
+      python3 -I -c 'import sys,json; d=json.load(sys.stdin); print(json.dumps({k:str(d.get(k,""))[:64] for k in ("ip","city","country","org")}))' 2>/dev/null ||
+      echo '{}'
+    ;;
+
+  latency)
+    # Round trip to a public resolver, through the tunnel when connected.
+    ms=$(ping -n -c1 -W2 "${SURFSHARK_WG_PING_HOST:-1.1.1.1}" 2>/dev/null | sed -n 's/.*time=\([0-9.]*\).*/\1/p')
+    echo "${ms:--1}"
+    ;;
+
+  up) [[ -n ${2:-} ]] || { echo "$M_USAGE_UP" >&2; exit 1; }; up "$2" ;;
+
+  down) down ;;
+
+  toggle)
+    if [[ -n $(active) ]]; then
+      down
+    else
+      target=$(cat "$LAST_FILE" 2>/dev/null)
+      [[ -n $target ]] && list | grep -qx -- "$target" || target=$(list | head -1)
+      if [[ -z $target ]]; then
+        notify -u critical "$M_NOSERVERS" "$M_IMPORT_HINT"
+        exit 1
+      fi
+      up "$target"
+    fi
+    ;;
+
+  pick)
+    mapfile -t servers < <(list)
+    if (( ${#servers[@]} == 0 )); then
+      notify -u critical "$M_NOSERVERS" "$M_IMPORT_HINT"
+      exit 1
+    fi
+    current=$(active)
+    options=()
+    [[ -n $current ]] && options+=("$M_DISCONNECT")
+    for s in "${servers[@]}"; do options+=("$(label "$s")"); done
+    extra=()
+    [[ -n $current ]] && extra=(-- --selected "$(label "$current")")
+    choice=$(omarchy-menu-select "Surfshark" "${options[@]}" "${extra[@]}") || exit 0
+    [[ -z $choice ]] && exit 0
+    if [[ $choice == "$M_DISCONNECT" ]]; then down; else up "$choice"; fi
+    ;;
+
+  remove)
+    [[ -n ${2:-} ]] || exit 1
+    name=$(conn_name "$2")
+    list | grep -qx -- "$name" || { echo "$M_NOTFOUND: $2" >&2; exit 1; }
+    nmcli connection delete "$name" >/dev/null && echo "$M_REMOVED: $(label "$name")"
+    ;;
+
+  import)
+    shift
+    (( $# == 0 )) && set -- "$HOME/Downloads"
+    files=()
+    for arg in "$@"; do
+      if [[ -d $arg ]]; then
+        while IFS= read -r -d '' f; do files+=("$f"); done < <(find "$arg" -maxdepth 1 -name '*.conf' -print0)
+      else
+        files+=("$arg")
+      fi
+    done
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    imported=0
+    for f in "${files[@]}"; do
+      grep -q '^\[Interface\]' "$f" 2>/dev/null && grep -qi '^PrivateKey' "$f" || continue
+      host=$(sed -n 's/^[Ee]ndpoint *= *\([^:]*\):.*/\1/p' "$f" | head -1)
+      # es-mad.prod.surfshark.com -> ss-es-mad (Linux interface names: max 15 chars)
+      short=${host%%.*}
+      [[ -z $short ]] && short=$(basename "$f" .conf)
+      short=$(tr -cd 'A-Za-z0-9-' <<<"$short")
+      name="${PREFIX}${short}"
+      name=${name:0:15}
+      was_active=$([[ $(active) == "$name" ]] && echo 1)
+      nmcli connection delete "$name" >/dev/null 2>&1
+      cp "$f" "$tmp/$name.conf"
+      if nmcli connection import type wireguard file "$tmp/$name.conf" >/dev/null; then
+        nmcli connection modify "$name" connection.autoconnect no
+        [[ -z $was_active ]] && nmcli connection down "$name" >/dev/null 2>&1
+        echo "$M_IMPORTED: $(label "$name")  ($(basename "$f"))"
+        imported=$((imported + 1))
+      else
+        echo "$M_IMPORT_ERR $f" >&2
+      fi
+    done
+    echo "$imported $M_IMPORTED_N."
+    ;;
+
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
