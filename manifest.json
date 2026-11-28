@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "halprez.surfshark-wg",
   "name": "Surfshark WireGuard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "halprez",
   "license": "MIT",
-  "description": "Surfshark VPN over WireGuard and NetworkManager: connection status, server switching, live traffic monitor and connection health in the Omarchy bar.",
+  "description": "Surfshark VPN over WireGuard and NetworkManager: connection status, server switching, kill switch, live traffic monitor and connection health in the Omarchy bar.",
   "kinds": [
     "bar-widget"
   ],

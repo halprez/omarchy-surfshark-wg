@@ -27,5 +27,15 @@
   "tooltipOn": "Surfshark: %1\nClic: detalles · Clic dcho: desconectar",
   "tooltipOff": "Surfshark: desconectado\nClic: detalles · Clic dcho: conectar",
   "tooltipEmpty": "Surfshark: sin servidores\nImpórtalos con: surfshark-wg import",
-  "failed": "No se pudo conectar a %1"
+  "failed": "No se pudo conectar a %1",
+  "killswitch": "Kill switch",
+  "ksOn": "Activado: Internet solo sale por la VPN",
+  "ksOff": "Desactivado: el tráfico puede salir sin VPN",
+  "ksBlocked": "Internet bloqueado hasta que conectes un servidor",
+  "ksMissing": "No instalado. Haz clic para configurarlo (pide tu contraseña una vez)",
+  "ksOutdated": "El ayudante quedó desactualizado tras una actualización. Haz clic para reinstalar",
+  "ksInstall": "Instalar kill switch",
+  "ksTooltip": "Kill switch activado",
+  "tooltipBlocked": "Surfshark: desconectado, Internet bloqueado por el kill switch\nClic: detalles · Clic dcho: conectar",
+  "ksFailed": "No se pudo cambiar el kill switch"
 }

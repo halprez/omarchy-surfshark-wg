@@ -41,6 +41,12 @@ Panel {
   property string pendingTarget: ""
   property string errorText: ""
 
+  // Kill switch: "on" | "off" | "missing" (not installed) | "outdated"
+  property string killswitch: "missing"
+  readonly property bool ksOn: killswitch === "on"
+  readonly property bool ksReady: killswitch === "on" || killswitch === "off"
+  readonly property bool blocked: ksOn && !connected
+
   // ── Traffic monitor ──────────────────────────────────────────────────────
   readonly property int historyLength: 60
   property var rxHistory: []
@@ -109,6 +115,21 @@ Panel {
     runAction(["up", label], "up", label)
   }
 
+  function toggleKillswitch() {
+    if (actionProc.running) return
+    if (!ksReady) {
+      // One-time setup needs sudo: run it in a terminal the user can type into.
+      Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", script, "killswitch", "install"])
+      return
+    }
+    var target = ksOn ? "off" : "on"
+    errorText = ""
+    pending = "ks"
+    killswitch = target   // optimistic; the next status poll confirms it
+    actionProc.command = [script, "killswitch", target]
+    actionProc.running = true
+  }
+
   function disconnect() { if (!busy) runAction(["down"], "down", "") }
 
   function togglePower() {
@@ -153,6 +174,7 @@ Panel {
     tunnelIp = String(s.address || "").slice(0, 64)
     endpoint = String(s.endpoint || "").slice(0, 128)
     since = Number(s.since) || 0
+    killswitch = ["on", "off", "missing", "outdated"].indexOf(String(s.killswitch)) >= 0 ? String(s.killswitch) : "missing"
     loaded = true
 
     if (current !== wasCurrent) {
@@ -170,16 +192,22 @@ Panel {
     cursorActive = true
     if (dy === 0) return
     if (focusSection === "header") {
-      if (dy > 0 && servers.length > 0) { focusSection = "servers"; serverIndex = 0 }
+      if (dy > 0) focusSection = "killswitch"
       return
     }
-    if (dy < 0 && serverIndex === 0) { focusSection = "header"; if (panelFlick) panelFlick.contentY = 0; return }
+    if (focusSection === "killswitch") {
+      if (dy < 0) { focusSection = "header"; if (panelFlick) panelFlick.contentY = 0 }
+      else if (servers.length > 0) { focusSection = "servers"; serverIndex = 0; scrollCursorIntoView() }
+      return
+    }
+    if (dy < 0 && serverIndex === 0) { focusSection = "killswitch"; return }
     serverIndex = Math.max(0, Math.min(servers.length - 1, serverIndex + dy))
     scrollCursorIntoView()
   }
 
   function activateCursor() {
     if (focusSection === "header") togglePower()
+    else if (focusSection === "killswitch") toggleKillswitch()
     else if (servers.length > 0) connectTo(servers[serverIndex])
   }
 
@@ -259,6 +287,8 @@ Panel {
     onExited: function(exitCode) {
       if (exitCode !== 0 && root.pending === "up")
         root.errorText = strings.t("failed").arg(root.placeText(root.pendingTarget))
+      else if (exitCode !== 0 && root.pending === "ks")
+        root.errorText = strings.t("ksFailed")
       root.pending = ""
       root.pendingTarget = ""
       root.refresh()
@@ -307,7 +337,9 @@ Panel {
     slotSize: Style.bar.statusSlot
     tooltipText: root.servers.length === 0 && root.loaded
       ? strings.t("tooltipEmpty")
-      : (root.connected ? strings.t("tooltipOn").arg(root.placeText(root.current)) : strings.t("tooltipOff"))
+      : (root.connected ? strings.t("tooltipOn").arg(root.placeText(root.current))
+                        : (root.blocked ? strings.t("tooltipBlocked") : strings.t("tooltipOff")))
+        + (root.ksOn ? "\n" + strings.t("ksTooltip") : "")
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.togglePower()
       else if (buttonCode === Qt.MiddleButton) root.refresh()
@@ -341,6 +373,7 @@ Panel {
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "t" || t === "T") root.togglePower()
+        else if (t === "k" || t === "K") root.toggleKillswitch()
         else if (t === "r" || t === "R") { root.refresh(); root.refreshPublic(); root.refreshLatency() }
       }
 
@@ -414,6 +447,9 @@ Panel {
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.WordWrap
           }
+
+          // Kill switch.
+          KillSwitchRow { width: parent.width; visible: root.servers.length > 0 }
 
           // Connection status.
           Column {
@@ -626,6 +662,87 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.icon
         Layout.alignment: Qt.AlignVCenter
+      }
+    }
+  }
+
+  component KillSwitchRow: CursorSurface {
+    id: ksRow
+    hasCursor: root.cursorActive && root.focusSection === "killswitch"
+    foreground: root.foreground
+    implicitHeight: ksLayout.implicitHeight + Style.spacing.rowPaddingX
+
+    MouseArea {
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onEntered: { root.cursorActive = true; root.focusSection = "killswitch" }
+      onClicked: root.toggleKillswitch()
+    }
+
+    RowLayout {
+      id: ksLayout
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(10)
+
+      Text {
+        textFormat: Text.PlainText
+        text: String.fromCodePoint(root.ksOn ? 0xF033E : 0xF0FC6)
+        color: root.blocked ? root.urgent : (root.ksOn ? root.accent : root.dim)
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.icon
+        Layout.alignment: Qt.AlignVCenter
+      }
+
+      ColumnLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(1)
+
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: strings.t("killswitch")
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          elide: Text.ElideRight
+        }
+        Text {
+          textFormat: Text.PlainText
+          Layout.fillWidth: true
+          text: root.killswitch === "missing" ? strings.t("ksMissing")
+              : root.killswitch === "outdated" ? strings.t("ksOutdated")
+              : root.blocked ? strings.t("ksBlocked")
+              : root.ksOn ? strings.t("ksOn") : strings.t("ksOff")
+          color: root.blocked || root.killswitch === "outdated" ? root.urgent : root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      ToggleSwitch {
+        visible: root.ksReady
+        checked: root.ksOn
+        busy: root.pending === "ks"
+        foreground: root.foreground
+        cursorRing: false
+        Layout.alignment: Qt.AlignVCenter
+        onToggled: root.toggleKillswitch()
+      }
+
+      PanelActionButton {
+        visible: !root.ksReady
+        iconText: String.fromCodePoint(0xF0493)
+        tooltipText: strings.t("ksInstall")
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        Layout.alignment: Qt.AlignVCenter
+        onClicked: root.toggleKillswitch()
       }
     }
   }

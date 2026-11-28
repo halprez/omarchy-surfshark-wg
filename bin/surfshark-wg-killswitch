@@ -1,0 +1,117 @@
+#!/bin/bash
+# surfshark-wg-killswitch: root helper that blocks Internet traffic outside the
+# WireGuard tunnel. Installed root-owned by `surfshark-wg killswitch install`
+# to /usr/local/lib/surfshark-wg/killswitch; never run it from a user-writable path
+# through sudo.
+#
+#   killswitch on [port...]   Load the rules (WireGuard UDP ports, default 51820)
+#   killswitch off            Remove the rules
+#   killswitch boot           Re-apply at boot if it was left on
+#   killswitch status         Print on/off
+#
+# Rules live in their own nftables table, independent of ufw/iptables. A packet
+# must pass every base chain on a hook, so this table only ever adds blocking.
+# Allowed outside the tunnel: loopback, ss-* tunnels, tailscale0, LAN/private
+# ranges, DHCP, DNS (53, 853) and WireGuard handshakes on the given ports.
+
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+
+TABLE="surfshark_killswitch"
+ETC_DIR=/etc/surfshark-wg
+RUN_DIR=/run/surfshark-wg
+PREFIX="ss-"
+
+publish() {
+  mkdir -p "$RUN_DIR"
+  chmod 755 "$RUN_DIR"
+  echo "$1" >"$RUN_DIR/killswitch"
+  chmod 644 "$RUN_DIR/killswitch"
+}
+
+loaded() { nft list table inet "$TABLE" >/dev/null 2>&1; }
+
+apply() {
+  local ports="$1"
+  nft -f - <<EOF
+table inet $TABLE
+delete table inet $TABLE
+table inet $TABLE {
+  set wg_ports { type inet_service; elements = { $ports } }
+  set private4 {
+    type ipv4_addr; flags interval
+    elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }
+  }
+  set private6 {
+    type ipv6_addr; flags interval
+    elements = { fc00::/7, fe80::/10, ff00::/8 }
+  }
+
+  chain output {
+    type filter hook output priority filter - 10; policy accept;
+    oifname "lo" accept
+    oifname "${PREFIX}*" accept
+    oifname "tailscale0" accept
+    udp dport @wg_ports accept
+    udp dport { 67, 68 } accept
+    udp dport 53 accept
+    tcp dport { 53, 853 } accept
+    ip daddr @private4 accept
+    ip6 daddr @private6 accept
+    counter reject with icmpx type admin-prohibited
+  }
+
+  chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    oifname "${PREFIX}*" accept
+    oifname { "lo", "tailscale0" } accept
+    ip daddr @private4 accept
+    ip6 daddr @private6 accept
+    counter reject with icmpx type admin-prohibited
+  }
+}
+EOF
+}
+
+valid_ports() {
+  local out="" p
+  for p in "$@"; do
+    [[ $p =~ ^[0-9]{1,5}$ ]] && (( p > 0 && p < 65536 )) || { echo "invalid port: $p" >&2; exit 2; }
+    out+="${out:+, }$p"
+  done
+  echo "${out:-51820}"
+}
+
+[[ $EUID -eq 0 ]] || { echo "must run as root" >&2; exit 1; }
+mkdir -p "$ETC_DIR"
+
+case "${1:-status}" in
+  on)
+    shift
+    ports=$(valid_ports "$@")
+    apply "$ports"
+    echo "$ports" >"$ETC_DIR/ports"
+    echo on >"$ETC_DIR/killswitch"
+    publish on
+    ;;
+  off)
+    loaded && nft delete table inet "$TABLE"
+    echo off >"$ETC_DIR/killswitch"
+    publish off
+    ;;
+  boot)
+    if [[ $(cat "$ETC_DIR/killswitch" 2>/dev/null) == on ]]; then
+      apply "$(cat "$ETC_DIR/ports" 2>/dev/null || echo 51820)"
+      publish on
+    else
+      publish off
+    fi
+    ;;
+  status)
+    if loaded; then echo on; else echo off; fi
+    ;;
+  *)
+    echo "usage: killswitch on [port...] | off | boot | status" >&2
+    exit 2
+    ;;
+esac

@@ -27,5 +27,15 @@
   "tooltipOn": "Surfshark: %1\nClick: details · Right click: disconnect",
   "tooltipOff": "Surfshark: disconnected\nClick: details · Right click: connect",
   "tooltipEmpty": "Surfshark: no servers\nImport them with: surfshark-wg import",
-  "failed": "Could not connect to %1"
+  "failed": "Could not connect to %1",
+  "killswitch": "Kill switch",
+  "ksOn": "On: Internet only goes through the VPN",
+  "ksOff": "Off: traffic can leave without the VPN",
+  "ksBlocked": "Internet blocked until you connect a server",
+  "ksMissing": "Not installed. Click to set it up (asks for your password once)",
+  "ksOutdated": "Helper outdated after an update. Click to reinstall",
+  "ksInstall": "Install kill switch",
+  "ksTooltip": "Kill switch on",
+  "tooltipBlocked": "Surfshark: disconnected, Internet blocked by the kill switch\nClick: details · Right click: connect",
+  "ksFailed": "Could not change the kill switch"
 }

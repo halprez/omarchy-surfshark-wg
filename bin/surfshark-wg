@@ -12,6 +12,10 @@
 #   surfshark-wg status                     JSON status (used by the bar widget)
 #   surfshark-wg publicip                   Public IP and location, as JSON (asks ipinfo.io)
 #   surfshark-wg latency                    Round trip time in ms to 1.1.1.1 (-1 if no reply)
+#   surfshark-wg killswitch install         One-time setup (sudo): root helper, boot service, sudoers rule
+#   surfshark-wg killswitch on|off|toggle   Block all Internet traffic outside the VPN
+#   surfshark-wg killswitch status          on | off | missing (not installed) | outdated
+#   surfshark-wg killswitch uninstall       Turn it off and remove the helper (sudo)
 
 set -uo pipefail
 
@@ -20,6 +24,13 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/surfshark-wg"
 LAST_FILE="$STATE_DIR/last"
 mkdir -p "$STATE_DIR"
 
+SELF_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+KS_SOURCE="$SELF_DIR/surfshark-wg-killswitch"
+KS_HELPER=/usr/local/lib/surfshark-wg/killswitch
+KS_RUN=/run/surfshark-wg/killswitch
+KS_SUDOERS=/etc/sudoers.d/surfshark-wg
+KS_UNIT=/etc/systemd/system/surfshark-wg-killswitch.service
+
 # Messages follow the system language (Spanish or English).
 if [[ ${LC_ALL:-${LC_MESSAGES:-${LANG:-}}} == es* ]]; then
   M_CONNECTED="VPN conectada"; M_DISCONNECTED="VPN desconectada"; M_FAILED="No se pudo conectar"
@@ -27,12 +38,20 @@ if [[ ${LC_ALL:-${LC_MESSAGES:-${LANG:-}}} == es* ]]; then
   M_DISCONNECT="Desconectar"; M_IMPORTED="Importado"; M_IMPORT_ERR="Error importando"
   M_IMPORTED_N="servidor(es) importado(s)"; M_USAGE_UP="uso: surfshark-wg up <servidor>"
   M_REMOVED="Eliminado"; M_NOTFOUND="No existe el servidor"
+  M_KS_ON="Kill switch activado"; M_KS_ON_BODY="Sin VPN no sale tráfico a Internet"
+  M_KS_OFF="Kill switch desactivado"; M_KS_MISSING="Kill switch no instalado. Ejecuta: surfshark-wg killswitch install"
+  M_KS_INSTALLED="Kill switch instalado. Actívalo con: surfshark-wg killswitch on"
+  M_KS_UNINSTALLED="Kill switch eliminado"
 else
   M_CONNECTED="VPN connected"; M_DISCONNECTED="VPN disconnected"; M_FAILED="Could not connect"
   M_NOSERVERS="No servers"; M_IMPORT_HINT="Import your .conf files with: surfshark-wg import"
   M_DISCONNECT="Disconnect"; M_IMPORTED="Imported"; M_IMPORT_ERR="Failed to import"
   M_IMPORTED_N="server(s) imported"; M_USAGE_UP="usage: surfshark-wg up <server>"
   M_REMOVED="Removed"; M_NOTFOUND="No such server"
+  M_KS_ON="Kill switch on"; M_KS_ON_BODY="No Internet traffic leaves without the VPN"
+  M_KS_OFF="Kill switch off"; M_KS_MISSING="Kill switch not installed. Run: surfshark-wg killswitch install"
+  M_KS_INSTALLED="Kill switch installed. Turn it on with: surfshark-wg killswitch on"
+  M_KS_UNINSTALLED="Kill switch removed"
 fi
 
 list() {
@@ -73,6 +92,29 @@ down() {
   nmcli connection down "$current" >/dev/null && notify "$M_DISCONNECTED" "$(label "$current")"
 }
 
+ks_state() {
+  [[ -x $KS_HELPER ]] || { echo missing; return; }
+  [[ -f $KS_SOURCE ]] && ! cmp -s "$KS_SOURCE" "$KS_HELPER" && { echo outdated; return; }
+  [[ $(cat "$KS_RUN" 2>/dev/null) == on ]] && echo on || echo off
+}
+
+ks_ports() {
+  local s ports
+  ports=$(for s in $(list); do
+    nmcli -g wireguard.peers connection show "$s" 2>/dev/null | sed -n 's/.*endpoint=[^ ,;]*:\([0-9]\{1,5\}\).*/\1/p'
+  done | sort -un)
+  echo "${ports:-51820}"
+}
+
+ks_run() {
+  [[ -x $KS_HELPER ]] || { echo "$M_KS_MISSING" >&2; notify -u critical "Kill switch" "$M_KS_MISSING"; return 1; }
+  sudo -n "$KS_HELPER" "$@"
+}
+
+as_root() {
+  if [[ -t 0 ]]; then sudo "$@"; else pkexec "$@"; fi
+}
+
 json_status() {
   local current last servers="" s rx=0 tx=0 since=0 address="" endpoint="" dev
   current=$(active)
@@ -94,9 +136,9 @@ json_status() {
     endpoint=$(nmcli -g wireguard.peers connection show "$current" 2>/dev/null | head -1 |
       sed -n 's/.*endpoint=\([^ ,;]*\).*/\1/p' | tr -d '\\')
   fi
-  printf '{"connected":%s,"label":"%s","last":"%s","servers":[%s],"rx":%s,"tx":%s,"since":%s,"address":"%s","endpoint":"%s"}\n' \
+  printf '{"connected":%s,"label":"%s","last":"%s","servers":[%s],"rx":%s,"tx":%s,"since":%s,"address":"%s","endpoint":"%s","killswitch":"%s"}\n' \
     "$([[ -n $current ]] && echo true || echo false)" "$(label "$current")" "$(label "$last")" \
-    "$servers" "${rx:-0}" "${tx:-0}" "${since:-0}" "$address" "$endpoint"
+    "$servers" "${rx:-0}" "${tx:-0}" "${since:-0}" "$address" "$endpoint" "$(ks_state)"
 }
 
 case "${1:-help}" in
@@ -196,5 +238,64 @@ case "${1:-help}" in
     echo "$imported $M_IMPORTED_N."
     ;;
 
-  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+  killswitch)
+    case "${2:-status}" in
+      status) ks_state ;;
+      on)
+        # shellcheck disable=SC2046
+        ks_run on $(ks_ports) && notify "$M_KS_ON" "$M_KS_ON_BODY"
+        ;;
+      off) ks_run off && notify "$M_KS_OFF" ;;
+      toggle)
+        if [[ $(ks_state) == on ]]; then "$0" killswitch off; else "$0" killswitch on; fi
+        ;;
+      install)
+        [[ -f $KS_SOURCE ]] || { echo "missing $KS_SOURCE" >&2; exit 1; }
+        user=$(id -un)
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        printf '%s ALL=(root) NOPASSWD: %s\n' "$user" "$KS_HELPER" >"$tmp/sudoers"
+        cat >"$tmp/unit" <<UNIT
+[Unit]
+Description=Surfshark WireGuard kill switch
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$KS_HELPER boot
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        as_root bash -c '
+          set -e
+          install -D -o root -g root -m 755 "$1" "$2"
+          visudo -cqf "$3"
+          install -o root -g root -m 440 "$3" "$4"
+          install -o root -g root -m 644 "$5" "$6"
+          systemctl daemon-reload
+          systemctl enable surfshark-wg-killswitch.service >/dev/null 2>&1
+          "$2" boot
+        ' _ "$KS_SOURCE" "$KS_HELPER" "$tmp/sudoers" "$KS_SUDOERS" "$tmp/unit" "$KS_UNIT" &&
+          echo "$M_KS_INSTALLED"
+        ;;
+      uninstall)
+        as_root bash -c '
+          [[ -x "$1" ]] && "$1" off
+          systemctl disable surfshark-wg-killswitch.service >/dev/null 2>&1 || true
+          rm -f "$1" "$2" "$3"
+          rmdir /usr/local/lib/surfshark-wg 2>/dev/null || true
+          rm -rf /etc/surfshark-wg /run/surfshark-wg
+          systemctl daemon-reload
+        ' _ "$KS_HELPER" "$KS_SUDOERS" "$KS_UNIT" && echo "$M_KS_UNINSTALLED"
+        ;;
+      *) echo "usage: surfshark-wg killswitch install|on|off|toggle|status|uninstall" >&2; exit 1 ;;
+    esac
+    ;;
+
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac
